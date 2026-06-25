@@ -1,0 +1,141 @@
+# DRAFT — NOT YET MERGED. The `engine = "sglang"` native-inference backend lives
+# on branch `feat/0.7-sglang-engine` (Increment 2) and is NOT merged into a
+# shipping ato (only `engine = "llama.cpp"` ships today). This manifest is the
+# target shape for the SGLang engine and serves as the bring-up fixture. The
+# field names below (engine / engine_version / model_repo / model_revision /
+# model_repo_sha256 / model_repo_include / model_repo_gated) are the REAL
+# Increment-2 manifest fields (crates/capsule/src/foundation/types/manifest.rs).
+# See README.md for the A6000 / CUDA prerequisites and the merge status.
+
+schema_version = "0.3"
+name = "qwen3-sglang"
+version = "0.1.0"
+type = "app"
+description = "Run Qwen3-30B-A3B (MoE, 30B total / 3B active) served by SGLang on an NVIDIA A6000 (Ampere, 48 GB) — Dockerless, host-native, OpenAI-compatible. Ato fetches a pinned SGLang venv AND the Hugging Face model snapshot and runs `sglang.launch_server` as a host process. Linux + CUDA only."
+homepage = "https://github.com/ato-run/ato"
+
+# REQUIRES a CUDA-ready Linux host (NVIDIA GPU + driver + CUDA runtime + a usable
+# sglang venv). There is NO CPU/Vulkan/Metal fallback — SGLang is CUDA-only and
+# fails closed if the host is not ready (crates/.../native_inference/sglang.rs
+# `plan_variant`). Provision + verify the host first:
+#   sudo ato runner provision --profile nvidia-cuda
+#   ato runner doctor --profile nvidia-cuda
+default_target = "chat"
+
+# Provenance: the canonical GitHub repo this capsule is published from. Desktop /
+# CLI check the fetched recipe against this on run (must be the GitHub full_name
+# casing).
+[source]
+repository = "Koh0920/qwen3-sglang"
+
+# SGLang JIT-compiles CUDA kernels at runtime (tvm_ffi -> ninja -> nvcc), so the
+# engine child must keep CUDA_HOME. Host isolation env_clear()s the child down to
+# a fixed passthrough set; this allow-lists CUDA_HOME through it (ato-run/ato#783).
+[isolation]
+allow_env = ["CUDA_HOME"]
+
+[targets.chat]
+runtime = "native-inference"
+# Managed engine: Ato creates a pinned SGLang venv in its toolchain cache
+# (~/.ato/store/runtimes/sglang/<version>) and runs `sglang.launch_server` as a
+# host process. (Local override: `engine_path` = a python that already has sglang.)
+engine = "sglang"
+engine_variant = "cuda"        # CUDA-only; the single managed build. Omit = same default.
+
+# PINNED sglang wheel — validated on a real RTX A6000 (2026-06-25): SGLang 0.5.9
+# served Qwen3-30B-A3B-GPTQ-Int4 (gptq_marlin kernel; no AWQ fallback) at
+# TTFT ~64ms / ~184 tok/s. The managed venv is `sglang[srt]` on the torch cu128
+# index — see ato-run/ato#776 for the turnkey fetcher recipe.
+engine_version = "0.5.9"
+# DEV-ONLY OVERRIDE: until ato-run/ato#776 lands the turnkey managed venv build,
+# run this capsule against a hand-built `sglang[srt]`+cu128 venv by uncommenting:
+#   engine_path = "/path/to/sglang-venv/bin/python"
+
+# Managed model: Hugging Face snapshot at a PINNED immutable commit, downloaded,
+# per-file sha256-verified, and content-addressed in the Ato store
+# (~/.ato/store/repos/sha256-<digest>); re-runs reuse it offline.
+#
+# Qwen/Qwen3-30B-A3B-GPTQ-Int4: the OFFICIAL Qwen MoE (30B total / 3B active),
+# GPTQ 4-bit. A single `model.safetensors` (~16.9 GB) + tokenizer (~17 GB total),
+# so it fits a 48 GB A6000 with ~30 GB free for the KV cache. SGLang auto-detects
+# the GPTQ quant from quantize_config.json (no --quantization flag is emitted by
+# the Inc2 engine — see README "What actually gets spawned").
+# (Local override: `model` = a local model directory.)
+model_repo = "Qwen/Qwen3-30B-A3B-GPTQ-Int4"
+
+# IMMUTABLE 40-hex commit (NOT a branch). Resolved on the A6000 host = the `main`
+# commit of Qwen/Qwen3-30B-A3B-GPTQ-Int4 at validation time (2026-06-25).
+model_revision = "9b534e4318b7ebc3c961a839f13eb18b1833f441"
+# Digest-of-digests over the included file set, resolved on the A6000 host (the
+# engine downloads + per-file sha256-verifies, then checks this 64-hex digest).
+model_repo_sha256 = "8a6f50ca6c3d5e31d3bb2aede407f7aea3804559c87db0cc70e378a4dce78d17"
+
+# File allowlist for the snapshot. Qwen3-30B-A3B-GPTQ-Int4 ships a SINGLE
+# `model.safetensors` (no shard index), plus the GPTQ `quantize_config.json`
+# that SGLang reads to auto-select the quant. Keep tokenizer + config files.
+model_repo_include = [
+  "config.json",
+  "generation_config.json",
+  "quantize_config.json",
+  "model.safetensors",
+  "tokenizer.json",
+  "tokenizer_config.json",
+  "vocab.json",
+  "merges.txt",
+]
+# model_repo_gated = true   # NOT needed: Qwen/Qwen3-30B-A3B-GPTQ-Int4 is public.
+                            # Set ONLY for a gated repo; reads HF_TOKEN at fetch
+                            # time (never logged/persisted).
+
+# Extra SGLang engine flags appended AFTER the base argv (Increment 2.5
+# `server_args` passthrough). These are TUNABLE for the A6000 — adjust to taste:
+#   --mem-fraction-static 0.9  reserve 90% of the 48 GB VRAM for the KV cache /
+#                              weights (leaves headroom for CUDA-graph capture);
+#                              lower it (e.g. 0.85) if you hit OOM at cold start.
+#   --context-length 8192      cap the served context to fit the KV cache budget
+#                              (Qwen3-30B-A3B is 32k-native / 131k with YaRN, but
+#                              a smaller window keeps the A6000 KV cache modest).
+# Launcher/engine-controlled flags (--port / -p, --host, --model-path / -m /
+# --model) are REJECTED at manifest validation — the launcher injects --port,
+# forces --host 127.0.0.1, and the engine sets --model-path from model_repo.
+# Add more here if the MoE needs them, e.g.:
+#   "--quantization", "moe_wna16"     # if SGLang doesn't auto-pick the MoE quant
+#   "--reasoning-parser", "qwen3"     # to expose Qwen3 reasoning content
+#   "--tp-size", "2"                  # only on a multi-GPU host
+server_args = ["--mem-fraction-static", "0.9", "--context-length", "8192"]
+
+# SGLang env: CUDA device selection + HF cache. HF_TOKEN only needed if the model
+# repo is gated (model_repo_gated = true).
+allow_env = ["CUDA_VISIBLE_DEVICES", "LD_LIBRARY_PATH", "HF_HOME"]
+
+# sglang.launch_server listens here; Ato's host launcher injects `--port <N>`
+# (resolved/allocated) and runs readiness on the resolved port, then reports the
+# OpenAI-compatible app_url. 30000 is SGLang's conventional default and is used
+# only when the launcher does not allocate a port. NOTE: SGLang's `GET /health`
+# is a LIVENESS probe that can return 200 before weights finish loading — the
+# correct DEEP-READINESS check is `POST /health_generate` (or `GET
+# /get_model_info`). With a ~17 GB MoE the cold load is multi-minute, so verify
+# with /health_generate before driving traffic (see README).
+port = 30000
+
+# ─────────────────────────────────────────────────────────────────────────────
+# FALLBACK MODEL (the spec-verified safe default) — Qwen/Qwen3-32B-AWQ.
+# Use this if the Qwen3-30B-A3B-GPTQ-Int4 MoE path misbehaves on the A6000.
+# Why a fallback: GPTQ-Int4 *MoE* on SGLang is newer and less proven than dense
+# AWQ — SGLang's own quantized-MoE path has documented rough edges (sgl-project/
+# sglang #9838 "CompressedTensorsWNA16 … VLLM is not installed", #6221 "GPTQ-INT4
+# perf needs improvement"), and on the torch-2.6.0-constrained 0.4.6.x line the
+# `moe_wna16` MoE kernel is early. Qwen3-32B-AWQ is dense, ~18-20 GB, uses the
+# well-trodden awq_marlin Ampere path, and fits a 48 GB A6000. It ALSO runs on
+# sglang 0.4.6.post5 (no engine_version change needed). To switch, replace the
+# model_* block above with:
+#
+#   model_repo        = "Qwen/Qwen3-32B-AWQ"
+#   model_revision    = "<RESOLVE-WITH-`ato lock`>"
+#   model_repo_sha256 = "<RESOLVE-WITH-`ato lock`>"
+#   model_repo_include = [
+#     "config.json", "generation_config.json",
+#     "*.safetensors", "*.json", "tokenizer*",
+#   ]
+#   # (engine_version stays "0.4.6.post5")
+# ─────────────────────────────────────────────────────────────────────────────
